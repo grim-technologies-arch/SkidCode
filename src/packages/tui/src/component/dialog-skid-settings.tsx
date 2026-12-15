@@ -69,7 +69,7 @@ export function DialogSkidSettings() {
         value: "warp-install",
         title: "Cloudflare WARP Client (Dependency)",
         description: warpInstalled()
-          ? "warp-cli.exe detected — select to reinstall/repair"
+          ? "warp-cli detected — select to reinstall/repair"
           : "Download and install Cloudflare WARP client from cloudflareclient.com",
         footer: busy() ? "Working..." : warpStatus,
       },

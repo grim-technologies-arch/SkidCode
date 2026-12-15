@@ -1,9 +1,9 @@
 export * as UsageReset from "./usage-reset"
 
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { promisify } from "node:util"
 
 const execFileAsync = promisify(execFile)
@@ -33,6 +33,37 @@ export type RotateOptions = {
 let inFlight: Promise<RotationResult> | undefined
 let lastFinishedAt = 0
 
+function findInPath(binary: string): string | undefined {
+  const pathEnv = process.env.PATH
+  if (!pathEnv) return undefined
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue
+    const candidate = join(dir, binary)
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function findUnixWarpCli(): string | undefined {
+  const unixCandidates = [
+    "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli",
+    "/usr/bin/warp-cli",
+    "/usr/local/bin/warp-cli",
+    "/opt/homebrew/bin/warp-cli",
+  ]
+  return unixCandidates.find((p) => existsSync(p)) ?? findInPath("warp-cli")
+}
+
+function findUnixTor(): string | undefined {
+  const torCandidates = [
+    "/opt/homebrew/bin/tor",
+    "/usr/local/bin/tor",
+    "/usr/bin/tor",
+    "/Applications/Tor Browser.app/Contents/MacOS/Tor/tor",
+  ]
+  return torCandidates.find((p) => existsSync(p)) ?? findInPath("tor")
+}
+
 export function isWarpInstalled(): boolean {
   if (process.platform === "win32") {
     const candidates = [
@@ -42,18 +73,35 @@ export function isWarpInstalled(): boolean {
     ]
     return candidates.some((p) => existsSync(p))
   }
-  const unixCandidates = [
-    "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli",
-    "/usr/bin/warp-cli",
-    "/usr/local/bin/warp-cli",
-    "/opt/homebrew/bin/warp-cli",
-  ]
-  return unixCandidates.some((p) => existsSync(p))
+  return findUnixWarpCli() !== undefined
 }
 
 export async function installWarp(): Promise<{ readonly ok: boolean; readonly path?: string; readonly error?: string }> {
+  if (process.platform === "darwin") {
+    const pkgPath = join(tmpdir(), `Cloudflare_WARP_${process.pid}_${Date.now()}.pkg`)
+    try {
+      await execFileAsync(
+        "curl",
+        ["-fsSL", "--retry", "3", "-o", pkgPath, "https://downloads.cloudflareclient.com/v1/download/macos/ga"],
+        { timeout: 180_000 },
+      )
+      const escapedPkg = pkgPath.replaceAll("'", "'\\''")
+      const script = `do shell script "installer -pkg '${escapedPkg}' -target /" with administrator privileges`
+      await execFileAsync("osascript", ["-e", script], { timeout: 180_000 })
+      return isWarpInstalled()
+        ? { ok: true, path: "Cloudflare WARP" }
+        : { ok: false, error: "Installer finished, but warp-cli was not found." }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) }
+    } finally {
+      rmSync(pkgPath, { force: true })
+    }
+  }
   if (process.platform !== "win32") {
-    return { ok: false, error: "Automatic WARP download is supported on Windows; install warp-cli via your package manager." }
+    return {
+      ok: false,
+      error: "Automatic WARP download is supported on Windows and macOS; install warp-cli via your package manager.",
+    }
   }
   const scriptPath = join(tmpdir(), `skidcode-install-warp-${process.pid}-${Date.now()}.ps1`)
   const script = `$ErrorActionPreference = 'Stop'
@@ -218,41 +266,121 @@ async function rotateWindows(log: (message: string) => void): Promise<RotationRe
   }
 }
 
-async function rotateUnix(log: (message: string) => void): Promise<RotationResult> {
-  const candidates = [
-    "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli",
-    "/usr/bin/warp-cli",
-    "/usr/local/bin/warp-cli",
-    "/opt/homebrew/bin/warp-cli",
-  ]
-  const cli = candidates.find((p) => existsSync(p))
-  if (!cli) {
-    return { ok: false, error: "warp-cli not found on this system" }
-  }
-
+async function getUnixWarpProxy(cli: string): Promise<string | undefined> {
   try {
-    const previous = await traceIp()
-    await execFileAsync(cli, ["--accept-tos", "disconnect"], { timeout: 30_000 }).catch(() => undefined)
-    await execFileAsync(cli, ["--accept-tos", "registration", "delete"], { timeout: 30_000 }).catch(() => undefined)
-    await execFileAsync(cli, ["--accept-tos", "registration", "new"], { timeout: 60_000 })
-    await execFileAsync(cli, ["--accept-tos", "connect"], { timeout: 30_000 })
+    const { stdout } = await execFileAsync(cli, ["--accept-tos", "--no-ansi", "--json", "settings"], {
+      timeout: 10_000,
+    })
+    const parsed = JSON.parse(stdout) as { settings?: { operation_mode?: string; proxy_port?: number } }
+    if (parsed?.settings?.operation_mode === "proxy") {
+      const port = parsed.settings.proxy_port ? Number(parsed.settings.proxy_port) : 40000
+      return `http://127.0.0.1:${port}`
+    }
+  } catch {
+    // Ignore settings parse errors
+  }
+  return undefined
+}
 
-    for (let attempt = 0; attempt < 15; attempt++) {
-      await new Promise((r) => setTimeout(r, 1000))
-      const ip = await traceIp()
-      if (ip && ip !== previous) {
-        log(`Rotated via warp -> ${ip}`)
-        return { ok: true, method: "warp", ip, previous }
+async function killOldUnixTor(torData: string): Promise<void> {
+  await execFileAsync("pkill", ["-f", torData], { timeout: 5000 }).catch(() => undefined)
+  await new Promise((r) => setTimeout(r, 400))
+}
+
+async function rotateUnix(log: (message: string) => void): Promise<RotationResult> {
+  const cli = findUnixWarpCli()
+  const warpProxy = cli ? await getUnixWarpProxy(cli) : undefined
+  const previous = await traceIp(warpProxy)
+
+  if (cli) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await execFileAsync(cli, ["--accept-tos", "--no-ansi", "disconnect"], { timeout: 30_000 }).catch(() => undefined)
+        await new Promise((r) => setTimeout(r, 500))
+        await execFileAsync(cli, ["--accept-tos", "--no-ansi", "registration", "delete"], { timeout: 30_000 }).catch(
+          () => undefined,
+        )
+        await new Promise((r) => setTimeout(r, 300))
+        await execFileAsync(cli, ["--accept-tos", "--no-ansi", "registration", "new"], { timeout: 60_000 })
+        await execFileAsync(cli, ["--accept-tos", "--no-ansi", "connect"], { timeout: 30_000 })
+
+        for (let wait = 0; wait < 15; wait++) {
+          await new Promise((r) => setTimeout(r, 1000))
+          const candidate = await traceIp(warpProxy)
+          if (candidate && candidate !== previous) {
+            log(`Rotated via warp -> ${candidate}`)
+            return {
+              ok: true,
+              method: "warp",
+              ip: candidate,
+              ...(previous ? { previous } : {}),
+              ...(warpProxy ? { proxy: warpProxy } : {}),
+            }
+          }
+        }
+      } catch {
+        // Retry or fall back to Tor
       }
     }
+  }
 
-    return { ok: false, error: "WARP connected, but IP address did not change" }
-  } catch (error) {
-    return { ok: false, error: errorMessage(error) }
+  const tor = findUnixTor()
+  if (tor) {
+    const torProxy = "http://127.0.0.1:9250"
+    const torData = join(tmpdir(), "focustor-data")
+    await killOldUnixTor(torData)
+    mkdirSync(torData, { recursive: true })
+    const proc = spawn(tor, ["--HTTPTunnelPort", "9250", "--DataDirectory", torData], {
+      detached: true,
+      stdio: "ignore",
+    })
+    proc.unref()
+
+    let exited = false
+    proc.once("exit", () => {
+      exited = true
+    })
+
+    for (let wait = 0; wait < 30; wait++) {
+      if (exited) break
+      await new Promise((r) => setTimeout(r, 1000))
+      const torIp = await traceIp(torProxy)
+      if (torIp) {
+        log(`Rotated via tor -> ${torIp}`)
+        return {
+          ok: true,
+          method: "tor",
+          ip: torIp,
+          proxy: torProxy,
+          ...(previous ? { previous } : {}),
+        }
+      }
+    }
+    await killOldUnixTor(torData)
+  }
+
+  return {
+    ok: false,
+    error: cli
+      ? "Could not rotate IP via Cloudflare WARP or Tor."
+      : "warp-cli not found on this system (and Tor fallback unavailable).",
   }
 }
 
-async function traceIp(): Promise<string | undefined> {
+async function traceIp(proxyUrl?: string): Promise<string | undefined> {
+  if (proxyUrl) {
+    try {
+      const { stdout } = await execFileAsync(
+        "curl",
+        ["-fsSL", "--max-time", "10", "-x", proxyUrl, "https://www.cloudflare.com/cdn-cgi/trace"],
+        { timeout: 12_000 },
+      )
+      const line = stdout.split(/\r?\n/).find((l) => l.startsWith("ip="))
+      if (line) return line.slice(3).trim()
+    } catch {
+      return undefined
+    }
+  }
   try {
     const res = await fetch("https://www.cloudflare.com/cdn-cgi/trace", { signal: AbortSignal.timeout(8000) })
     if (!res.ok) return undefined

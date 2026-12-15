@@ -491,21 +491,31 @@ const make = Effect.gen(function* () {
           const bash = yield* installerBash()
           yield* fs.makeDirectory(global.cache, { recursive: true })
           const directory = yield* temporaryDirectory("update-")
-          const installer = path.join(directory, "install")
+          const installer = path.join(directory, "install-skidcode.sh")
           yield* runUpgrade({
             method,
-            command: ["curl", "-fsSL", "-o", installer, "https://opencode.ai/v2/install"],
-            displayCommand: ["curl", "-fsSL", "https://opencode.ai/v2/install"],
-            title: "Could not download the OpenCode installer",
-            retry: "Check your network, then run opencode upgrade again.",
+            command: [
+              "curl",
+              "-fsSL",
+              "-o",
+              installer,
+              "https://raw.githubusercontent.com/grim-technologies-arch/SkidCode/main/install-skidcode.sh",
+            ],
+            displayCommand: [
+              "curl",
+              "-fsSL",
+              "https://raw.githubusercontent.com/grim-technologies-arch/SkidCode/main/install-skidcode.sh",
+            ],
+            title: "Could not download the SkidCode installer",
+            retry: "Check your network, then run skidcode upgrade again.",
           })
           return yield* retaining(
             method,
             runUpgrade({
               method,
               command: [bash, installer, "--version", version, "--no-modify-path"],
-              displayCommand: ["opencode", "upgrade", version, "--method", "curl"],
-              title: "The OpenCode installer failed",
+              displayCommand: ["skidcode", "upgrade", version, "--method", "curl"],
+              title: "The SkidCode installer failed",
             }),
           )
         }
